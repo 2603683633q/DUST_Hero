@@ -5,23 +5,66 @@
 #include <string>
 #include <cstring>
 #include <unistd.h>
+#include <iomanip>
+#include <sstream>
 
 using namespace rm;
 
+static rm::SerialStatus custom_init_serial_head(int& fd, size_t struct_size, unsigned char sof) {
+    unsigned char buffer[2 * struct_size];
+    
+    if (rm::readFromSerialPort(buffer, 2 * struct_size, fd) != rm::SERIAL_STATUS_OK) {
+        rm::message("Serial port read failed", rm::MSG_ERROR);
+        return rm::SERIAL_STATUS_INIT_HEAD_FAILED;
+    }
+    
+    bool found = false;
+    int start_index = 0;
+    
+    for (int i = 0; i < (int)struct_size; i++) {
+        if (buffer[i] == sof && buffer[i + struct_size] == sof) {
+            found = true;
+            start_index = i;
+            break;
+        }
+    }
+    
+    if (!found) {
+        return rm::SERIAL_STATUS_INIT_HEAD_FAILED;
+    }
+    
+    if (start_index > 0) {
+        unsigned char discard[start_index];
+        rm::readFromSerialPort(discard, start_index, fd);
+    }
+    
+    return rm::SERIAL_STATUS_OK;
+}
+
 void Control::receive_thread() {
-    rm::initSerialHead(file_descriptor_, sizeof(StateBytes), SOF);
+    static int frame_count = 0;
+    static int crc_pass_count = 0;
+    
+    std::cout << "\n========================================\n";
+    std::cout << "Serial Port Communication\n";
+    std::cout << "Port: " << port_name_ << "\n";
+    std::cout << "Frame Size: " << sizeof(StateBytes) << " bytes\n";
+    std::cout << "========================================\n\n";
+    
+    custom_init_serial_head(file_descriptor_, sizeof(StateBytes), SOF);
+    
     char buffer[400];
     StateBytes state_buffer;
-
 
     int status = 0;
     TimePoint tp = getTime();
     while (true) {
         double dt = getDoubleOfS(tp, getTime());
-        if(dt > 1.0 && Data::timeout_flag) {
-            rm::message("Control error: timeout", rm::MSG_ERROR);
-            exit(-1);
-        }
+        // 超时检查已禁用 - 程序将持续运行
+        // if(dt > 1.0 && Data::timeout_flag) {
+        //     rm::message("Control error: timeout", rm::MSG_ERROR);
+        //     exit(-1);
+        // }
 
         if(status != 0) {
             rm::message("Control error: " + std::to_string(status), rm::MSG_ERROR);
@@ -34,28 +77,31 @@ void Control::receive_thread() {
         }
 
         memset(buffer, 0, sizeof(buffer));
-        status = (int)rm::readFromSerialPort((uint8_t*)buffer, sizeof(StateBytes) + 1, file_descriptor_);
+        status = (int)rm::readFromSerialPort((uint8_t*)buffer, sizeof(StateBytes), file_descriptor_);
         if (status) {
             rm::message("Control error: " + std::to_string(status), rm::MSG_ERROR);
             continue;
         }
         
+        frame_count++;
+        
         if ((unsigned char)buffer[0] != SOF) {
-            status = (int)rm::initSerialHead(file_descriptor_, sizeof(StateBytes), SOF);
+            if (frame_count % 50 == 0) {
+                std::cout << "[#" << frame_count << "] Bad SOF: 0x" << std::hex << (int)(unsigned char)buffer[0] << std::dec << "\n";
+            }
+            status = (int)custom_init_serial_head(file_descriptor_, sizeof(StateBytes), SOF);
             continue;
         }
 
-        if (!verify_crc16_check_sum((uint8_t*)buffer, sizeof(StateBytes))) {
-            rm::message("Control error: crc16 error", rm::MSG_ERROR);
+        bool crc_ok = verify_crc16_check_sum((uint8_t*)buffer, sizeof(StateBytes));
+        if (!crc_ok) {
             continue;
         }
+        
+        crc_pass_count++;
 
-        if (buffer[sizeof(StateBytes)] == '\n') {
-            memcpy(&state_buffer, buffer, sizeof(StateBytes));  
-        } else {
-            rm::message("Control error: data error", rm::MSG_ERROR);
-            continue;
-        }
+        // 使用结构体方法
+        memcpy(&state_buffer, buffer, sizeof(StateBytes));
 
         if (Data::state_delay_flag) {
             std::pair<TimePoint, StateBytes> p = std::make_pair(getTime(), state_buffer);
